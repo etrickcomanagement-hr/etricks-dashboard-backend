@@ -56,6 +56,8 @@ function createSession({ role, departmentId = null, employeeId = null, clientId 
   return { token, expires };
 }
 
+const OPS_LABEL = 'Operations';
+
 function sessionFromToken(token) {
   if (!token) return null;
   const s = db.get('SELECT * FROM sessions WHERE token_hash=?', sha(token));
@@ -81,7 +83,8 @@ function sessionFromToken(token) {
       return null;
     }
   }
-  return { role: s.role, departmentId: s.departmentId, employeeId: s.employeeId, clientId: s.clientId ?? null, label: s.label, tokenHash: s.tokenHash };
+  // The Operations portal signs in as an admin (so it has every permission of the admin) with this label; nothing else can have it.
+  return { role: s.role, departmentId: s.departmentId, employeeId: s.employeeId, clientId: s.clientId ?? null, label: s.label, tokenHash: s.tokenHash, ops: s.role === 'admin' && s.label === OPS_LABEL };
 }
 const destroySession = (tokenHash) => db.run('DELETE FROM sessions WHERE token_hash=?', tokenHash);
 const purgeSessions = () => db.run('DELETE FROM sessions WHERE expires_at < ?', new Date().toISOString());
@@ -113,4 +116,4 @@ function generatePassword(len = 12) {
 }
 const generatePin = () => String(crypto.randomInt(0, 1000000)).padStart(6, '0');
 
-module.exports = { hashSecret, verifySecret, verifySecretAsync, tagOf, createSession, sessionFromToken, destroySession, purgeSessions, throttle, generatePassword, generatePin };
+module.exports = { OPS_LABEL, hashSecret, verifySecret, verifySecretAsync, tagOf, createSession, sessionFromToken, destroySession, purgeSessions, throttle, generatePassword, generatePin };

@@ -449,7 +449,7 @@ module.exports = {
       const e = reportInput(ctx.body, c.currency);
       if (ctx.user.role === 'member' && e.date < addDays(today(), -31)) throw bad('You can only add updates from the last 31 days');
       const now = new Date().toISOString();
-      const label = ctx.user.role === 'admin' ? 'Administrator' : db.get('SELECT name FROM employees WHERE id=?', ctx.user.employeeId)?.name;
+      const label = ctx.user.role === 'admin' ? (ctx.user.ops ? 'Operations' : 'Administrator') : db.get('SELECT name FROM employees WHERE id=?', ctx.user.employeeId)?.name;
       const r = db.insert('client_reports', { clientId: c.id, ...e, submittedBy: ctx.user.employeeId ?? null, submittedLabel: label, accountNo: clientAccounts.ensure(c.id, ctx.user.employeeId ?? null), createdAt: now, updatedAt: now });
       ctx.audit('client_update', 'client', c.id, `${c.username} ${e.date}: ${e.orders} orders, sales ${e.sales} ${e.currency}`, c.departmentId);
       return { id: r.id };
@@ -496,7 +496,7 @@ module.exports = {
       const file = attachments.parse(ctx.body.attachment);
       const body = str(ctx.body.body, 'Message', { required: !file, max: 2000 }) ?? '';
       if (file && db.get('SELECT COUNT(*) AS n FROM chat_attachments WHERE client_id=? AND created_at>=? AND message_id IN (SELECT id FROM client_messages WHERE from_client=0)', c.id, new Date(Date.now() - 3600e3).toISOString()).n >= 60) throw new HttpError(429, 'Too many files in the last hour. Please wait a little.');
-      const label = ctx.user.role === 'admin' ? 'Administrator' : db.get('SELECT name, role FROM employees WHERE id=?', ctx.user.employeeId);
+      const label = ctx.user.role === 'admin' ? (ctx.user.ops ? 'Operations' : 'Administrator') : db.get('SELECT name, role FROM employees WHERE id=?', ctx.user.employeeId);
       const who = typeof label === 'string' ? label : label.name;
       const now = new Date().toISOString();
       const r = db.tx(() => {

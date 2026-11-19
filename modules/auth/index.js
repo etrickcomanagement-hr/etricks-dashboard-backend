@@ -14,14 +14,14 @@ const cookie = (token, maxAgeSec) =>
 function startSession(ctx, info) {
   const { token } = auth.createSession(info);
   ctx.res.setHeader('Set-Cookie', cookie(token, config.sessionHours * 3600));
-  ctx.user = { role: info.role, label: info.label, departmentId: info.departmentId ?? null, employeeId: info.employeeId ?? null, clientId: info.clientId ?? null };
+  ctx.user = { role: info.role, label: info.label, departmentId: info.departmentId ?? null, employeeId: info.employeeId ?? null, clientId: info.clientId ?? null, ops: info.role === 'admin' && info.label === auth.OPS_LABEL };
 }
 
 // What the website needs to know about whoever is signed in (name, department, team).
 function publicUser(u) {
   if (!u) return null;
   const out = { role: u.role, label: u.label, departmentId: u.departmentId, employeeId: u.employeeId, name: null, departmentName: null, teamId: null, teamName: null };
-  if (u.role === 'admin') return out;
+  if (u.role === 'admin') return { ...out, ops: !!u.ops };
   if (u.role === 'client') {
     // a client sees only their own client ID and department: never a staff name
     const c = db.get('SELECT c.username, d.name AS department_name FROM clients c JOIN departments d ON d.id=c.department_id WHERE c.id=?', u.clientId);
@@ -102,13 +102,17 @@ module.exports = {
       return { ok: true };
     });
     m.get('/api/gate/status', { roles: ['admin'] }, () => gate.status());
+    // Passwords that belong to the real admin only: the Operations portal has every other power of the admin but cannot change these.
+    const adminOnly = (ctx) => { if (ctx.user.ops) throw new HttpError(403, 'Only the admin can do this'); };
     m.put('/api/gate', { roles: ['admin'] }, (ctx) => {
+      adminOnly(ctx);
       gate.set(accounts.validatePassword(ctx.body.password, 'Access password'));
       ctx.res.setHeader('Set-Cookie', gate.cookieHeader(config.secureCookies)); // the admin's own browser keeps working
       ctx.audit('gate_changed', 'gate', null, null);
       return gate.status();
     });
     m.del('/api/gate', { roles: ['admin'] }, (ctx) => {
+      adminOnly(ctx);
       gate.clear();
       ctx.audit('gate_removed', 'gate', null, null);
       return gate.status();
@@ -136,10 +140,10 @@ module.exports = {
     });
 
     m.post('/api/auth/login', async (ctx) => {
-      const portal = oneOf(ctx.body.portal, 'Portal', ['admin', 'hod', 'leader', 'member', 'client'], { required: true });
+      const portal = oneOf(ctx.body.portal, 'Portal', ['admin', 'ops', 'hod', 'leader', 'member', 'client'], { required: true });
       const password = String(ctx.body.password || '');
       if (!password) throw bad('Password is required');
-      const deptId = portal === 'admin' ? 0 : int(ctx.body.departmentId, 'Department', { required: true });
+      const deptId = portal === 'admin' || portal === 'ops' ? 0 : int(ctx.body.departmentId, 'Department', { required: true });
       const key = `login|${ctx.ip}|${portal}|${deptId}`;
       auth.throttle.check(key);
       const denied = (msg = 'Incorrect password') => {
@@ -154,6 +158,17 @@ module.exports = {
         auth.throttle.ok(key);
         startSession(ctx, { role: 'admin', label: 'Administrator' });
         ctx.audit('login', 'portal', null, 'Admin portal');
+        return { user: publicUser(ctx.user) };
+      }
+
+      // The Operations portal: a second door to the same powers as the admin, with its own password that only the admin sets.
+      if (portal === 'ops') {
+        const hash = settings.get('opsHash');
+        if (!hash) throw new HttpError(403, 'The Operations portal is not switched on. The admin sets its password in Settings.');
+        if (!(await auth.verifySecretAsync(password, hash))) denied();
+        auth.throttle.ok(key);
+        startSession(ctx, { role: 'admin', label: auth.OPS_LABEL });
+        ctx.audit('login', 'portal', null, 'Operations portal');
         return { user: publicUser(ctx.user) };
       }
 
@@ -212,12 +227,34 @@ module.exports = {
     });
 
     m.put('/api/auth/admin-password', { roles: ['admin'] }, (ctx) => {
+      adminOnly(ctx);
       const next = str(ctx.body.newPassword, 'New password', { required: true, max: 100 });
       if (next.length < 8) throw bad('Password must be at least 8 characters');
       if (!auth.verifySecret(String(ctx.body.currentPassword || ''), settings.get('adminHash'))) throw new HttpError(401, 'Current password is incorrect');
       settings.set('adminHash', auth.hashSecret(next));
       ctx.audit('password_changed', 'portal', null, 'Admin password changed');
       return { ok: true };
+    });
+
+    // ---- the Operations portal password: set, changed and switched off by the admin alone ----
+    m.get('/api/ops', { roles: ['admin'] }, (ctx) => { adminOnly(ctx); return { enabled: !!settings.get('opsHash'), setAt: settings.get('opsSetAt') || null }; });
+    m.put('/api/ops', { roles: ['admin'] }, async (ctx) => {
+      adminOnly(ctx);
+      const pw = accounts.validatePassword(ctx.body.password, 'Operations password');
+      if (await auth.verifySecretAsync(pw, settings.get('adminHash'))) throw bad('The Operations password must be different from the admin password');
+      settings.set('opsHash', auth.hashSecret(pw));
+      settings.set('opsSetAt', new Date().toISOString());
+      db.run("DELETE FROM sessions WHERE role='admin' AND label=?", auth.OPS_LABEL); // whoever was signed in with the old password is signed out
+      ctx.audit('ops_password_changed', 'portal', null, 'Operations portal password set');
+      return { enabled: true, setAt: settings.get('opsSetAt') };
+    });
+    m.del('/api/ops', { roles: ['admin'] }, (ctx) => {
+      adminOnly(ctx);
+      settings.set('opsHash', '');
+      settings.set('opsSetAt', null);
+      db.run("DELETE FROM sessions WHERE role='admin' AND label=?", auth.OPS_LABEL);
+      ctx.audit('ops_portal_off', 'portal', null, 'Operations portal switched off');
+      return { enabled: false, setAt: null };
     });
   },
 };

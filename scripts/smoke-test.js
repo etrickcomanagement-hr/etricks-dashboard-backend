@@ -1257,6 +1257,38 @@ async function main() {
     check('the way of payment is in the activity log', logsPay.includes('salary_set') && logsPay.includes('paid: 500 + 5%'));
     for (const x of [pA, pB, pC, pD, pE]) await leaderA2('POST', `/api/employees/${x.id}/status`, { status: 'inactive' }); // people who were paid are deactivated, not deleted
 
+    console.log('Operations portal: every power of the admin behind a second door, with a password only the admin sets');
+    {
+      const OPS_PW = 'Ops-portal-pass-1';
+      check('before the admin switches it on, nobody can sign in to the Operations portal', (await anon('POST', '/api/auth/login', { portal: 'ops', password: OPS_PW })).status === 403 && (await admin('GET', '/api/ops')).data.enabled === false);
+      check('only the real admin sets its password: not a head, a leader, a member or a stranger', (await hodNew('PUT', '/api/ops', { password: OPS_PW })).status === 403 && (await leaderA2('PUT', '/api/ops', { password: OPS_PW })).status === 403 && (await anon('PUT', '/api/ops', { password: OPS_PW })).status === 401 && (await hodNew('GET', '/api/ops')).status === 403);
+      check('a short password and the admin password itself are refused', (await admin('PUT', '/api/ops', { password: 'short' })).status === 400 && (await admin('PUT', '/api/ops', { password: ADMIN_PW })).status === 400 && /different/.test((await admin('PUT', '/api/ops', { password: ADMIN_PW })).data.error));
+      check('the admin switches it on', (await admin('PUT', '/api/ops', { password: OPS_PW })).data.enabled === true && (await admin('GET', '/api/ops')).data.enabled === true && !!(await admin('GET', '/api/ops')).data.setAt);
+      check('a wrong password is refused; the admin password does not open this door, nor this password the admin door', (await anon('POST', '/api/auth/login', { portal: 'ops', password: 'Wrong-ops-pass-9' })).status === 401 && (await anon('POST', '/api/auth/login', { portal: 'ops', password: ADMIN_PW })).status === 401 && (await anon('POST', '/api/auth/login', { portal: 'admin', password: OPS_PW })).status === 401);
+      const OPS = client();
+      const opsLogin = await OPS('POST', '/api/auth/login', { portal: 'ops', password: OPS_PW });
+      check('the Operations portal signs in as an admin of its own: same role, labelled Operations', opsLogin.status === 200 && opsLogin.data.user.role === 'admin' && opsLogin.data.user.ops === true && opsLogin.data.user.label === 'Operations' && (await OPS('GET', '/api/auth/me')).data.user.ops === true && (await admin('GET', '/api/auth/me')).data.user.ops === false);
+      check('and it can do what the admin does: people, departments, clients, the log, the dashboard, backups, settings, health', (await OPS('GET', '/api/employees')).status === 200 && (await OPS('GET', '/api/departments')).data.length === 6 && (await OPS('GET', '/api/clients')).status === 200 && (await OPS('GET', '/api/logs?limit=5')).status === 200
+        && (await OPS('GET', '/api/dashboard')).data.departments.length === 6 && (await OPS('GET', '/api/backups')).status === 200 && (await OPS('GET', '/api/settings')).status === 200 && (await OPS('GET', '/api/metrics')).status === 200 && (await OPS('GET', '/api/leave')).status === 200 && (await OPS('GET', `/api/salaries?period=${TODAY.slice(0, 7)}`)).status === 200);
+      const oc = (await OPS('POST', '/api/clients', { departmentId: ebayId, teamId: tA, staffIds: [], username: 'ops.client', password: cpw })).data;
+      check('it creates and changes things like the admin (a client, with a chat of its own)', Number.isInteger(oc.id) && (await OPS('PUT', `/api/clients/${oc.id}`, { displayName: 'Made by Operations' })).status === 200);
+      await OPS('POST', `/api/clients/${oc.id}/chat`, { channel: 'inquiry', body: 'From operations' });
+      await admin('POST', `/api/clients/${oc.id}/chat`, { channel: 'inquiry', body: 'From the admin' });
+      const thread = (await admin('GET', `/api/clients/${oc.id}/chat?channel=inquiry`)).data.messages;
+      check('the team can tell who wrote: "Operations" or "Administrator"', thread.map((m) => m.author).join() === 'Operations,Administrator' && thread.every((m) => !m.fromClient));
+      await OPS('POST', '/api/backups');
+      const logsOps = (await admin('GET', '/api/logs?limit=300')).data;
+      check('what it does is in the activity log under its own name', logsOps.some((l) => l.action === 'login' && l.actorName === 'Operations') && logsOps.some((l) => l.action === 'backup_created' && l.actorName === 'Operations') && logsOps.some((l) => l.action === 'client_created' && l.actorName === 'Operations'));
+      check('it cannot touch the admin secrets: the admin password, the website access password, or the Operations password', (await OPS('PUT', '/api/auth/admin-password', { currentPassword: ADMIN_PW, newPassword: 'Another-admin-pass-1' })).status === 403 && (await OPS('PUT', '/api/gate', { password: 'Gate-by-ops-pass-1' })).status === 403 && (await OPS('DELETE', '/api/gate')).status === 403
+        && (await OPS('PUT', '/api/ops', { password: 'Ops-own-new-pass-1' })).status === 403 && (await OPS('DELETE', '/api/ops')).status === 403 && (await OPS('GET', '/api/ops')).status === 403 && (await anon('POST', '/api/auth/login', { portal: 'admin', password: ADMIN_PW })).status === 200);
+      await admin('DELETE', `/api/clients/${oc.id}`);
+      check('when the admin changes the password, whoever is signed in to Operations is signed out and the old password stops working', (await admin('PUT', '/api/ops', { password: 'Ops-portal-pass-2' })).status === 200 && (await OPS('GET', '/api/employees')).status === 401
+        && (await anon('POST', '/api/auth/login', { portal: 'ops', password: OPS_PW })).status === 401 && (await anon('POST', '/api/auth/login', { portal: 'ops', password: 'Ops-portal-pass-2' })).status === 200);
+      const OPS2 = client(); await OPS2('POST', '/api/auth/login', { portal: 'ops', password: 'Ops-portal-pass-2' });
+      check('the admin switches it off: the door closes at once, and whoever is inside is signed out', (await admin('DELETE', '/api/ops')).data.enabled === false && (await OPS2('GET', '/api/employees')).status === 401 && (await anon('POST', '/api/auth/login', { portal: 'ops', password: 'Ops-portal-pass-2' })).status === 403 && (await admin('GET', '/api/employees')).status === 200);
+      check('switching it on and off is in the log; the password itself never is', (await admin('GET', '/api/logs?limit=300')).data.some((l) => l.action === 'ops_password_changed') && (await admin('GET', '/api/logs?limit=300')).data.some((l) => l.action === 'ops_portal_off') && !JSON.stringify((await admin('GET', '/api/logs?limit=5000')).data).includes('Ops-portal-pass'));
+    }
+
     console.log('Speed and reliability: sign-in off the main thread, health, the server watching itself');
     {
       const tP = (await hod2('POST', '/api/teams', { name: 'Perf' })).data.id;
