@@ -40,6 +40,7 @@ Optional **website access password** (Settings): every visitor must type it befo
 ### Main features (current behaviour; keep it working)
 
 - **Clients** (`modules/clients`, `public/modules/clients.js`): the admin creates a client (ID, password, department, team, currency **AUD/USD/GBP**, private details). The admin picks the people who work for the client: **any leader or member of any department** (filter + search). A person can serve at most **30 clients**.
+- **Store accounts** (`core/clientgroup.js`): one login, several stores. A linked record has `clients.parent_id` (its platform is its department, `store_name` is what the client reads) and never signs in by itself. Admin: **+ Account**, **Join**, **Separate**. In the portal the sections are then the stores (not "Account N"); the chat is one for the group (read by all group ids, written to the root). Anything new that touches client data must consider the group.
 - **Client portal:** one login. Every person who works for the client has a fixed section, **"Account 1, Account 2..."**, numbered by when they first wrote. The client never sees staff names; it sees "eTricks". Pages:
   1. **Sales**: an "All accounts" tab plus one tab per account. It shows Client Updates converted to the client's currency using the exchange rates in Settings.
   2. **Chat & Inquiry**: one shared chat. Everybody chosen for the client, the head and the admin can write. There is no chat owner. Pictures (JPEG/PNG/GIF/WebP, ≤4 MB) and voice notes (≤3 min) are stored inside the DB.

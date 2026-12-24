@@ -180,14 +180,16 @@ module.exports = {
         if (!username) throw bad('Client ID is required');
         const ckey = `${key}|${username.toLowerCase()}`;
         auth.throttle.check(ckey);
-        const c = db.get('SELECT * FROM clients WHERE username=? AND department_id=?', username, deptId);
+        // Only a main login signs in (an account under it never does). A client with stores on several platforms may use the card
+        // of any of those departments.
+        const c = db.get('SELECT * FROM clients WHERE username=? AND parent_id IS NULL AND (department_id=? OR EXISTS (SELECT 1 FROM clients a WHERE a.parent_id=clients.id AND a.department_id=? AND a.status=\'active\'))', username, deptId, deptId);
         // always do the same amount of work, so a wrong ID cannot be told apart from a wrong password
         const ok = (await auth.verifySecretAsync(password, c ? c.passwordHash : DUMMY_HASH)) && !!c && c.status === 'active';
         if (!ok) { auth.throttle.fail(ckey); denied('Incorrect client ID or password'); }
         auth.throttle.ok(ckey); auth.throttle.ok(key);
         db.update('clients', c.id, { lastLoginAt: new Date().toISOString() });
-        startSession(ctx, { role: 'client', departmentId: deptId, clientId: c.id, label: `Client ${c.username}` });
-        ctx.audit('login', 'portal', c.id, `Client portal (${c.username})`, deptId);
+        startSession(ctx, { role: 'client', departmentId: c.departmentId, clientId: c.id, label: `Client ${c.username}` });
+        ctx.audit('login', 'portal', c.id, `Client portal (${c.username})`, c.departmentId);
         return { user: publicUser(ctx.user) };
       }
 

@@ -5,6 +5,7 @@ const db = require('../../core/db');
 const notify = require('../../core/notify');
 const attachments = require('../../core/attachments');
 const clientAccounts = require('../../core/clientaccounts');
+const group = require('../../core/clientgroup');
 const settings = require('../../core/settings');
 const { CURRENCIES, converter, converterTo } = require('../../core/currency');
 const { HttpError, str, int, num, date, oneOf, bad, today, addDays, round } = require('../../core/util');
@@ -22,6 +23,8 @@ const { HttpError, str, int, num, date, oneOf, bad, today, addDays, round } = re
  *     added just because they are in the same team. Staff see only the client ID; the real name, contact and secret details are for the admin.
  *   - One portal per client, one section per person who works for it: "Account 1", "Account 2" ... (never a name).
  *   - A chat is shared: everybody chosen for the client, the head of the department and the admin can read and write it.
+ *   - A client with stores on several platforms has ONE login and one account per store (core/clientgroup.js). Each account has
+ *     its own people, sheets and updates; the client sees every account and their total; the chat is one for all of them.
  *   - Every client has a currency (AUD, USD or GBP) chosen by the admin: the client sees all its figures in it. An update has a
  *     currency too (it starts as the client's); one written in another currency is converted with the exchange rates in Settings.
  */
@@ -80,7 +83,7 @@ const CLIENT_SELECT = `
 
 // The staff view of a client: the ID only. The admin also gets the private details (but never the secret text here).
 function shape(ctx, c) {
-  const base = { id: c.id, username: c.username, departmentId: c.departmentId, teamId: c.teamId, status: c.status, currency: c.currency };
+  const base = { id: c.id, username: c.username, departmentId: c.departmentId, teamId: c.teamId, status: c.status, currency: c.currency, parentId: c.parentId ?? null, rootId: c.parentId ?? c.id, storeName: c.storeName ?? null };
   if (ctx.user.role !== 'admin') return base;
   return { ...base, displayName: c.displayName, contact: c.contact, departmentName: c.departmentName, teamName: c.teamName, hasSecret: !!c.secretInfo, lastLoginAt: c.lastLoginAt, createdAt: c.createdAt, staffCount: staffIds(c).length };
 }
@@ -101,8 +104,21 @@ function staffOf(c) {
   return [...new Set([...staffIds(c), ...heads])].map((employeeId) => ({ employeeId })).concat([{ role: 'admin' }]);
 }
 
-// Who is told when the client writes: everyone who works with the client, the head of the department and the admin.
-const chatRecipients = (c) => staffOf(c);
+// Who is told when the client writes: everyone who works on any account of this login, their heads of department and the admin.
+const chatRecipients = (c) => {
+  const seen = new Map();
+  for (const id of group.ids(c.id)) for (const to of staffOf(db.get('SELECT id, department_id FROM clients WHERE id=?', id))) seen.set(to.employeeId ?? to.role, to);
+  return [...seen.values()];
+};
+
+// The ID of an account that is added under a login: "CL-0001.Etsy", "CL-0001.Etsy2" ... It never signs in by itself.
+function accountUsername(parent, departmentName) {
+  const tail = group.platform(departmentName).replace(/[^A-Za-z0-9]/g, '').slice(0, 12) || 'Store';
+  const stem = `${parent.username.slice(0, 26 - tail.length)}.${tail}`;
+  let u = stem;
+  for (let n = 2; db.get('SELECT 1 AS x FROM clients WHERE username=?', u); n++) u = `${stem}${n}`;
+  return u;
+}
 
 // Who the admin can pick from: every active team leader and member of ANY department (optionally only one department / team).
 // One person can work for at most this many clients (each client is a separate sheet of that person).
@@ -141,13 +157,22 @@ function setStaff(c, employeeIds, ctx) {
 }
 
 // Last message of each chat, to know who has to answer.
+// The chat is one for a whole login group, so every account of the group gets the group's last message.
 function lastMessages(clientIds) {
   if (!clientIds.length) return {};
-  const rows = db.all(
-    `SELECT m.client_id, m.channel, m.from_client, m.created_at FROM client_messages m
-      WHERE m.id IN (SELECT MAX(id) FROM client_messages WHERE client_id IN (${clientIds.map(() => '?').join(',')}) GROUP BY client_id, channel)`, ...clientIds);
+  const cache = new Map();
   const out = {};
-  for (const r of rows) (out[r.clientId] ||= {})[r.channel] = { fromClient: !!r.fromClient, at: r.createdAt };
+  for (const id of clientIds) {
+    const root = group.rootId(id);
+    if (!cache.has(root)) {
+      const all = group.ids(root);
+      const rows = db.all(
+        `SELECT m.channel, m.from_client, m.created_at FROM client_messages m
+          WHERE m.id IN (SELECT MAX(id) FROM client_messages WHERE client_id IN (${group.marks(all)}) GROUP BY channel)`, ...all);
+      cache.set(root, Object.fromEntries(rows.map((r) => [r.channel, { fromClient: !!r.fromClient, at: r.createdAt }])));
+    }
+    out[id] = cache.get(root);
+  }
   return out;
 }
 
@@ -267,6 +292,10 @@ module.exports = {
       d.raw.exec(`UPDATE client_reports SET account_no = (SELECT a.number FROM client_accounts a WHERE a.client_id=client_reports.client_id AND a.who = COALESCE('e' || client_reports.submitted_by, 'x'));
         UPDATE sheet_publications SET account_no = (SELECT a.number FROM client_accounts a WHERE a.client_id=sheet_publications.client_id AND a.who = COALESCE('e' || sheet_publications.employee_id, 'x'));`);
     },
+    // 11: one login, several store accounts: an account points at the record that holds the login; the name is what the client reads
+    `ALTER TABLE clients ADD COLUMN parent_id INTEGER REFERENCES clients(id);
+     ALTER TABLE clients ADD COLUMN store_name TEXT;
+     CREATE INDEX idx_client_parent ON clients(parent_id);`,
   ],
 
   routes(m) {
@@ -314,10 +343,17 @@ module.exports = {
       if (!db.get('SELECT 1 AS x FROM departments WHERE id=?', departmentId)) throw bad('Department not found');
       const teamId = int(b.teamId, 'Team');
       checkTeam(departmentId, teamId);
-      const username = b.username && String(b.username).trim() ? String(b.username).trim() : nextUsername();
+      // an account under an existing login: no ID to type and no password of its own
+      let parent = null;
+      if (b.parentId) {
+        parent = db.get('SELECT * FROM clients WHERE id=?', int(b.parentId, 'Client', { required: true }));
+        if (!parent || parent.parentId) throw bad('An account can only be added under a client login');
+      }
+      const username = parent ? accountUsername(parent, db.get('SELECT name FROM departments WHERE id=?', departmentId).name)
+        : b.username && String(b.username).trim() ? String(b.username).trim() : nextUsername();
       if (!USERNAME.test(username)) throw bad('Client ID must be 3-30 characters: letters, numbers, dot, dash or underscore');
       if (db.get('SELECT 1 AS x FROM clients WHERE username=?', username)) throw bad('That client ID is already used');
-      const password = accounts.validatePassword(b.password, 'Client password');
+      const password = parent ? auth.generatePassword() + auth.generatePassword() : accounts.validatePassword(b.password, 'Client password');
       const now = new Date().toISOString();
       const wanted = Array.isArray(b.staffIds) ? b.staffIds : [];
       const ok = new Set(candidates().map((e) => e.id));
@@ -326,7 +362,8 @@ module.exports = {
         const row = db.insert('clients', {
           username, departmentId, teamId, displayName: str(b.displayName, 'Name', { max: 100 }), contact: str(b.contact, 'Contact', { max: 200 }),
           secretInfo: str(b.secretInfo, 'Account details', { max: 5000 }), passwordHash: auth.hashSecret(password), status: 'active', createdAt: now, updatedAt: now,
-          currency: oneOf(b.currency === undefined || b.currency === null || b.currency === '' ? defaultCurrency() : b.currency, 'Currency', CURRENCIES, { required: true }),
+          currency: oneOf(b.currency === undefined || b.currency === null || b.currency === '' ? (parent?.currency || defaultCurrency()) : b.currency, 'Currency', CURRENCIES, { required: true }),
+          parentId: parent?.id ?? null, storeName: str(b.storeName, 'Account name', { max: 60 }),
         });
         setStaff({ id: row.id, username, departmentId, teamId }, wanted, ctx);
         return row;
@@ -373,6 +410,7 @@ module.exports = {
           username, departmentId, teamId, status, displayName: str(b.displayName, 'Name', { max: 100 }), contact: str(b.contact, 'Contact', { max: 200 }),
           currency: b.currency === undefined || b.currency === null || b.currency === '' ? c.currency : oneOf(b.currency, 'Currency', CURRENCIES, { required: true }),
           ...(b.secretInfo !== undefined ? { secretInfo: str(b.secretInfo, 'Account details', { max: 5000 }) } : {}), updatedAt: new Date().toISOString(),
+          ...(b.storeName !== undefined ? { storeName: str(b.storeName, 'Account name', { max: 60 }) } : {}),
         });
         if (b.staffIds !== undefined) setStaff({ ...c, username, departmentId, teamId }, b.staffIds, ctx); // moving the client to another department or team keeps its people
       });
@@ -384,6 +422,7 @@ module.exports = {
 
     m.put('/api/clients/:id/password', { roles: ['admin'] }, (ctx) => {
       const c = staffClient(ctx, ctx.params.id);
+      if (c.parentId) throw bad('This account has no password of its own: the client signs in with the main login. Separate it first if it needs one');
       const password = accounts.validatePassword(ctx.body.password, 'Client password');
       db.update('clients', c.id, { passwordHash: auth.hashSecret(password), updatedAt: new Date().toISOString() });
       db.run('DELETE FROM sessions WHERE client_id=?', c.id);
@@ -400,6 +439,7 @@ module.exports = {
 
     m.del('/api/clients/:id', { roles: ['admin'] }, (ctx) => {
       const c = staffClient(ctx, ctx.params.id);
+      if (db.get('SELECT 1 AS x FROM clients WHERE parent_id=?', c.id)) throw bad('Other accounts sign in through this login. Separate or delete them first');
       db.run('DELETE FROM sessions WHERE client_id=?', c.id);
       db.run("DELETE FROM notifications WHERE recipient_role='client' AND recipient_id=?", c.id);
       db.run("DELETE FROM push_subscriptions WHERE recipient_role='client' AND recipient_id=?", c.id);
@@ -407,6 +447,37 @@ module.exports = {
       db.run('DELETE FROM sheet_publications WHERE client_id=?', c.id);
       db.run('DELETE FROM clients WHERE id=?', c.id); // reports and messages go with it
       ctx.audit('client_deleted', 'client', c.id, c.username, c.departmentId);
+      return { ok: true };
+    });
+
+    // Join an existing login (and the accounts already under it) to this one. Nothing written is moved or changed.
+    m.post('/api/clients/:id/link', { roles: ['admin'] }, (ctx) => {
+      const main = staffClient(ctx, ctx.params.id);
+      const other = staffClient(ctx, ctx.body.clientId);
+      if (main.parentId) throw bad('Join the accounts to a main login, not to one of its accounts');
+      if (other.id === main.id) throw bad('Choose another client');
+      if (other.parentId) throw bad('That account already belongs to a login. Separate it first');
+      const moving = group.ids(other.id);
+      db.tx(() => {
+        db.run(`UPDATE clients SET parent_id=?, updated_at=? WHERE id IN (${group.marks(moving)})`, main.id, new Date().toISOString(), ...moving);
+        for (const id of moving) { // their own logins stop working: the main login is the only one
+          db.run('DELETE FROM sessions WHERE client_id=?', id);
+          db.run("DELETE FROM notifications WHERE recipient_role='client' AND recipient_id=?", id);
+          db.run("DELETE FROM push_subscriptions WHERE recipient_role='client' AND recipient_id=?", id);
+        }
+      });
+      ctx.audit('client_accounts_joined', 'client', main.id, `${other.username} -> ${main.username}`, main.departmentId);
+      return { ok: true, accounts: group.ids(main.id).length };
+    });
+
+    // Undo: the account stands on its own again (the admin then sets a password for it if it should sign in).
+    m.post('/api/clients/:id/unlink', { roles: ['admin'] }, (ctx) => {
+      const c = staffClient(ctx, ctx.params.id);
+      if (!c.parentId) throw bad('This client is not joined to another login');
+      const main = db.get('SELECT username FROM clients WHERE id=?', c.parentId);
+      db.run('UPDATE clients SET parent_id=NULL, updated_at=? WHERE id=?', new Date().toISOString(), c.id);
+      db.run('DELETE FROM sessions WHERE client_id=?', c.parentId); // the portal is loaded afresh without it
+      ctx.audit('client_account_separated', 'client', c.id, `${c.username} from ${main?.username}`, c.departmentId);
       return { ok: true };
     });
 
@@ -481,10 +552,11 @@ module.exports = {
       const c = staffClient(ctx, ctx.params.id);
       const channel = oneOf(ctx.query.channel, 'Channel', CHANNELS, { required: true });
       const after = Number(ctx.query.after) || 0;
-      const rows = db.all('SELECT * FROM client_messages WHERE client_id=? AND channel=? AND id>? ORDER BY id DESC LIMIT 300', c.id, channel, after).reverse();
+      const all = group.ids(c.id); // one chat for every account of this login
+      const rows = db.all(`SELECT * FROM client_messages WHERE client_id IN (${group.marks(all)}) AND channel=? AND id>? ORDER BY id DESC LIMIT 300`, ...all, channel, after).reverse();
       // the client sees that their messages were read (by "eTricks": not by whom)
-      db.run('UPDATE client_messages SET read_at=? WHERE client_id=? AND channel=? AND from_client=1 AND read_at IS NULL', new Date().toISOString(), c.id, channel);
-      const last = db.get('SELECT from_client FROM client_messages WHERE client_id=? AND channel=? ORDER BY id DESC LIMIT 1', c.id, channel);
+      db.run(`UPDATE client_messages SET read_at=? WHERE client_id IN (${group.marks(all)}) AND channel=? AND from_client=1 AND read_at IS NULL`, new Date().toISOString(), ...all, channel);
+      const last = db.get(`SELECT from_client FROM client_messages WHERE client_id IN (${group.marks(all)}) AND channel=? ORDER BY id DESC LIMIT 1`, ...all, channel);
       const files = filesOf(rows);
       return { client: { id: c.id, username: c.username }, messages: rows.map((r) => toStaffMessage(r, files)), needsReply: !!last?.fromClient };
     });
@@ -495,18 +567,19 @@ module.exports = {
       const channel = oneOf(ctx.body.channel, 'Channel', CHANNELS, { required: true });
       const file = attachments.parse(ctx.body.attachment);
       const body = str(ctx.body.body, 'Message', { required: !file, max: 2000 }) ?? '';
-      if (file && db.get('SELECT COUNT(*) AS n FROM chat_attachments WHERE client_id=? AND created_at>=? AND message_id IN (SELECT id FROM client_messages WHERE from_client=0)', c.id, new Date(Date.now() - 3600e3).toISOString()).n >= 60) throw new HttpError(429, 'Too many files in the last hour. Please wait a little.');
+      const root = group.rootId(c.id);
+      if (file && db.get('SELECT COUNT(*) AS n FROM chat_attachments WHERE client_id=? AND created_at>=? AND message_id IN (SELECT id FROM client_messages WHERE from_client=0)', root, new Date(Date.now() - 3600e3).toISOString()).n >= 60) throw new HttpError(429, 'Too many files in the last hour. Please wait a little.');
       const label = ctx.user.role === 'admin' ? (ctx.user.ops ? 'Operations' : 'Administrator') : db.get('SELECT name, role FROM employees WHERE id=?', ctx.user.employeeId);
       const who = typeof label === 'string' ? label : label.name;
       const now = new Date().toISOString();
       const r = db.tx(() => {
-        const msg = db.insert('client_messages', { clientId: c.id, channel, fromClient: 0, staffId: ctx.user.employeeId ?? null, staffLabel: who, body, createdAt: now });
-        if (file) db.insert('chat_attachments', { messageId: msg.id, clientId: c.id, kind: file.kind, mime: file.mime, size: file.size, data: file.data, createdAt: now });
+        const msg = db.insert('client_messages', { clientId: root, channel, fromClient: 0, staffId: ctx.user.employeeId ?? null, staffLabel: who, body, createdAt: now });
+        if (file) db.insert('chat_attachments', { messageId: msg.id, clientId: root, kind: file.kind, mime: file.mime, size: file.size, data: file.data, createdAt: now });
         return msg;
       });
       ctx.audit(channel === 'alert' ? 'client_alert_sent' : 'client_message_sent', 'client', c.id, file ? `${c.username} (${file.kind})` : c.username, c.departmentId); // never the text
       // The text is never put into a notification: an alert may carry a code or a secret.
-      notify.send({ clientId: c.id }, channel === 'alert'
+      notify.send({ clientId: root }, channel === 'alert'
         ? { title: 'URGENT: eTricks needs your attention now', body: 'Open the Alerts section of your portal.', link: '#/portal-alerts', kind: 'alert', urgent: true }
         : { title: 'New message from eTricks', link: '#/portal-chat', kind: 'chat' });
       return { id: r.id };
@@ -514,7 +587,8 @@ module.exports = {
 
     m.get('/api/clients/:id/chat/files/:fid', { roles: STAFF }, (ctx) => {
       const c = staffClient(ctx, ctx.params.id);
-      const a = db.get('SELECT * FROM chat_attachments WHERE id=? AND client_id=?', int(ctx.params.fid, 'File', { required: true }), c.id);
+      const all = group.ids(c.id);
+      const a = db.get(`SELECT * FROM chat_attachments WHERE id=? AND client_id IN (${group.marks(all)})`, int(ctx.params.fid, 'File', { required: true }), ...all);
       if (!a) throw new HttpError(404, 'File not found');
       return attachments.serve(ctx, a);
     });
@@ -523,7 +597,8 @@ module.exports = {
     m.del('/api/clients/:id/chat', { roles: ['admin'] }, (ctx) => {
       const c = staffClient(ctx, ctx.params.id);
       const channel = oneOf(ctx.query.channel, 'Channel', CHANNELS, { required: true });
-      const n = db.run('DELETE FROM client_messages WHERE client_id=? AND channel=?', c.id, channel).changes;
+      const all = group.ids(c.id);
+      const n = db.run(`DELETE FROM client_messages WHERE client_id IN (${group.marks(all)}) AND channel=?`, ...all, channel).changes;
       ctx.audit('client_chat_cleared', 'client', c.id, `${c.username} ${channel}: ${n} messages`, c.departmentId);
       return { removed: n };
     });
@@ -535,12 +610,17 @@ module.exports = {
       const last = lastMessages(clients.map((c) => c.id));
       const items = [];
       let inquiries = 0;
+      const counted = new Set();
       for (const c of clients) {
+        const root = c.parentId ?? c.id;
+        if (counted.has(root)) continue;
+        counted.add(root);
+        const all = group.ids(root);
         if (last[c.id]?.inquiry?.fromClient) inquiries++;
         if (last[c.id]?.alert?.fromClient) {
           const since = db.get(
-            `SELECT MIN(created_at) AS t FROM client_messages WHERE client_id=? AND channel='alert' AND from_client=1
-               AND id > COALESCE((SELECT MAX(id) FROM client_messages WHERE client_id=? AND channel='alert' AND from_client=0), 0)`, c.id, c.id).t;
+            `SELECT MIN(created_at) AS t FROM client_messages WHERE client_id IN (${group.marks(all)}) AND channel='alert' AND from_client=1
+               AND id > COALESCE((SELECT MAX(id) FROM client_messages WHERE client_id IN (${group.marks(all)}) AND channel='alert' AND from_client=0), 0)`, ...all, ...all).t;
           items.push({ clientId: c.id, username: c.username, since });
         }
       }
@@ -561,16 +641,25 @@ module.exports = {
       if (from > to) throw bad('"To" cannot be before "From"');
       const conv = converterTo(c.currency);
       let converted = false;
-      const everyRow = db.all('SELECT date, market, store, orders, investment, sales, note, currency, account_no FROM client_reports WHERE client_id=? ORDER BY date, id', c.id);
-      // the sections of this client's portal: one per account that has something to show (updates or a sheet)
-      const accountNos = [...new Set([...everyRow.map((r) => r.accountNo), ...db.all('SELECT account_no FROM sheet_publications WHERE client_id=?', c.id).map((r) => r.accountNo)].filter((n) => n != null))].sort((x, y) => x - y);
+      // every account of this login that is switched on
+      const stores = group.members(c.id).filter((s) => s.id === c.id || s.status === 'active');
+      const joined = stores.length > 1;
+      const names = group.labels(stores);
+      const storeIds = stores.map((s) => s.id);
+      const everyRow = db.all(`SELECT client_id, date, market, store, orders, investment, sales, note, currency, account_no FROM client_reports WHERE client_id IN (${group.marks(storeIds)}) ORDER BY date, id`, ...storeIds);
+      // the sections of this client's portal: with several store accounts one per account; with one, one per person who wrote
+      const accountNos = joined ? storeIds
+        : [...new Set([...everyRow.map((r) => r.accountNo), ...db.all('SELECT account_no FROM sheet_publications WHERE client_id=?', c.id).map((r) => r.accountNo)].filter((n) => n != null))].sort((x, y) => x - y);
+      const sectionOf = (r) => (joined ? r.clientId : r.accountNo);
+      const sectionName = (n) => (joined ? names.get(n) : `Account ${n}`);
       const askedAccount = ctx.query.account === undefined || ctx.query.account === '' || ctx.query.account === 'all' ? null : int(ctx.query.account, 'Account', { required: true });
       if (askedAccount !== null && !accountNos.includes(askedAccount)) throw new HttpError(404, 'That section does not exist');
-      const all = everyRow.filter((r) => askedAccount === null || r.accountNo === askedAccount).map((r) => {
+      const inPortal = everyRow.map((r) => {
         if (r.currency === c.currency) return r;
         converted = true;
         return { ...r, investment: round(conv(r.investment, r.currency)), sales: round(conv(r.sales, r.currency)) };
       });
+      const all = inPortal.filter((r) => askedAccount === null || sectionOf(r) === askedAccount);
       const monthStart = `${day.slice(0, 8)}01`;
       const inRange = all.filter((r) => r.date >= from && r.date <= to);
       const byDay = new Map();
@@ -578,7 +667,7 @@ module.exports = {
       const days = [...byDay.entries()].sort((x, y) => y[0].localeCompare(x[0])).map(([d, rs]) => ({
         date: d, ...sums(rs),
         // what was done that day, as written for the client: always "eTricks"
-        updates: rs.map((r) => ({ market: r.market, store: r.store, orders: r.orders, investment: r.investment, sales: r.sales, revenue: revenueOf(r), note: r.note })),
+        updates: rs.map((r) => ({ account: joined && askedAccount === null ? names.get(r.clientId) : null, market: r.market, store: r.store, orders: r.orders, investment: r.investment, sales: r.sales, revenue: revenueOf(r), note: r.note })),
       }));
       const chart = [];
       for (let i = 13; i >= 0; i--) { const d = addDays(day, -i); chart.push({ date: d, ...sums(all.filter((r) => r.date === d)) }); }
@@ -591,26 +680,34 @@ module.exports = {
       };
       return {
         username: c.username, departmentName: c.departmentName, currency: c.currency, from, to, date: day, converted, currencies: all.length ? [block] : [],
-        accounts: accountNos.map((n) => ({ no: n, label: `Account ${n}` })), account: askedAccount === null ? 'all' : askedAccount,
+        accounts: accountNos.map((n) => ({ no: n, label: sectionName(n) })), account: askedAccount === null ? 'all' : askedAccount, joined,
+        // the report of every account side by side (shown with "All accounts")
+        byAccount: joined && askedAccount === null ? accountNos.map((n) => {
+          const rs = inPortal.filter((r) => r.clientId === n);
+          return { no: n, label: sectionName(n), today: sums(rs.filter((r) => r.date === day)), month: sums(rs.filter((r) => r.date >= monthStart)), total: sums(rs) };
+        }) : [],
       };
     });
 
     m.get('/api/portal/summary', { roles: CLIENT }, (ctx) => {
-      const n = (channel) => db.get('SELECT COUNT(*) AS n FROM client_messages WHERE client_id=? AND channel=? AND from_client=0 AND read_at IS NULL', ctx.user.clientId, channel).n;
+      const all = group.ids(ctx.user.clientId);
+      const n = (channel) => db.get(`SELECT COUNT(*) AS n FROM client_messages WHERE client_id IN (${group.marks(all)}) AND channel=? AND from_client=0 AND read_at IS NULL`, ...all, channel).n;
       return { inquiry: n('inquiry'), alert: n('alert') };
     });
 
     m.get('/api/portal/chat', { roles: CLIENT }, (ctx) => {
       const channel = oneOf(ctx.query.channel, 'Channel', CHANNELS, { required: true });
       const after = Number(ctx.query.after) || 0;
-      const rows = db.all('SELECT * FROM client_messages WHERE client_id=? AND channel=? AND id>? ORDER BY id DESC LIMIT 300', ctx.user.clientId, channel, after).reverse();
-      db.run('UPDATE client_messages SET read_at=? WHERE client_id=? AND channel=? AND from_client=0 AND read_at IS NULL', new Date().toISOString(), ctx.user.clientId, channel);
+      const all = group.ids(ctx.user.clientId);
+      const rows = db.all(`SELECT * FROM client_messages WHERE client_id IN (${group.marks(all)}) AND channel=? AND id>? ORDER BY id DESC LIMIT 300`, ...all, channel, after).reverse();
+      db.run(`UPDATE client_messages SET read_at=? WHERE client_id IN (${group.marks(all)}) AND channel=? AND from_client=0 AND read_at IS NULL`, new Date().toISOString(), ...all, channel);
       const files = filesOf(rows);
       return { messages: rows.map((r) => toClientMessage(r, files)) };
     });
 
     m.get('/api/portal/chat/files/:fid', { roles: CLIENT }, (ctx) => {
-      const a = db.get('SELECT * FROM chat_attachments WHERE id=? AND client_id=?', int(ctx.params.fid, 'File', { required: true }), ctx.user.clientId);
+      const all = group.ids(ctx.user.clientId);
+      const a = db.get(`SELECT * FROM chat_attachments WHERE id=? AND client_id IN (${group.marks(all)})`, int(ctx.params.fid, 'File', { required: true }), ...all);
       if (!a) throw new HttpError(404, 'File not found');
       return attachments.serve(ctx, a);
     });

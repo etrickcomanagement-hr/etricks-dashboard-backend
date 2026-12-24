@@ -1289,6 +1289,49 @@ async function main() {
       check('switching it on and off is in the log; the password itself never is', (await admin('GET', '/api/logs?limit=300')).data.some((l) => l.action === 'ops_password_changed') && (await admin('GET', '/api/logs?limit=300')).data.some((l) => l.action === 'ops_portal_off') && !JSON.stringify((await admin('GET', '/api/logs?limit=5000')).data).includes('Ops-portal-pass'));
     }
 
+    console.log('One login, several store accounts (eBay, Etsy ...): one report per account and all of them together');
+    {
+      const PW = 'Multi-store-pass-1';
+      const etsyId = (await admin('GET', '/api/departments')).data.find((d) => /etsy/i.test(d.name)).id;
+      const main = (await admin('POST', '/api/clients', { departmentId: ebayId, teamId: tA, staffIds: [], username: 'multi.store', password: PW, currency: 'USD', storeName: 'Store 1' })).data;
+      const etsy = (await admin('POST', '/api/clients', { parentId: main.id, departmentId: etsyId, staffIds: [], storeName: 'Craft shop' })).data;
+      check('the admin adds a store account under a login: it gets an ID of its own and needs no password', etsy.username === 'multi.store.Etsy' && (await admin('GET', `/api/clients/${etsy.id}`)).data.rootId === main.id);
+      check('an account cannot hold further accounts, and has no password to set', (await admin('POST', '/api/clients', { parentId: etsy.id, departmentId: etsyId, staffIds: [] })).status === 400 && (await admin('PUT', `/api/clients/${etsy.id}/password`, { password: PW })).status === 400);
+      const old = (await admin('POST', '/api/clients', { departmentId: amazonId, staffIds: [], username: 'multi.old', password: PW, currency: 'USD' })).data;
+      await admin('POST', '/api/client-reports', { clientId: main.id, date: TODAY, orders: 1, sales: 100, investment: 40 });
+      await admin('POST', '/api/client-reports', { clientId: etsy.id, date: TODAY, orders: 2, sales: 200, note: 'etsy work' });
+      await admin('POST', '/api/client-reports', { clientId: old.id, date: TODAY, orders: 3, sales: 300 });
+      const OLD = client(); await OLD('POST', '/api/auth/login', { portal: 'client', departmentId: amazonId, username: 'multi.old', password: PW });
+      await OLD('POST', '/api/portal/chat', { channel: 'inquiry', body: 'written on the old login' });
+      check('only the admin joins or separates logins', (await hodNew('POST', `/api/clients/${main.id}/link`, { clientId: old.id })).status === 403 && (await hodNew('POST', `/api/clients/${etsy.id}/unlink`, {})).status === 403);
+      const joined = await admin('POST', `/api/clients/${main.id}/link`, { clientId: old.id });
+      check('a login that existed already can be joined to it: the old one stops working at once', joined.status === 200 && joined.data.accounts === 3 && (await OLD('GET', '/api/portal/sales')).status === 401
+        && (await client()('POST', '/api/auth/login', { portal: 'client', departmentId: amazonId, username: 'multi.old', password: PW })).status === 401);
+      const M = client();
+      const inByEtsy = await M('POST', '/api/auth/login', { portal: 'client', departmentId: etsyId, username: 'multi.store', password: PW });
+      check('the client signs in once, on the card of any platform it has a store on (not on others, and never with an account ID)', inByEtsy.status === 200
+        && (await client()('POST', '/api/auth/login', { portal: 'client', departmentId: (await admin('GET', '/api/departments')).data.find((d) => /shopify/i.test(d.name)).id, username: 'multi.store', password: PW })).status === 401
+        && (await client()('POST', '/api/auth/login', { portal: 'client', departmentId: etsyId, username: etsy.username, password: PW })).status === 401);
+      const all = (await M('GET', '/api/portal/sales')).data;
+      check('All accounts adds every store up and shows one line per account, named after platform and store', all.joined && all.currencies[0].total.orders === 6 && all.currencies[0].total.sales === 600
+        && all.byAccount.map((a) => `${a.label}:${a.total.orders}`).join('|') === 'eBay · Store 1:1|Etsy · Craft shop:2|Amazon:3' && all.accounts.length === 3);
+      const one = (await M('GET', `/api/portal/sales?account=${etsy.id}`)).data;
+      check('each account has a report of its own', one.currencies[0].total.orders === 2 && one.byAccount.length === 0 && (await M('GET', '/api/portal/sales?account=999999')).status === 404);
+      check('no staff name or internal ID of an account is shown to the client', !/Administrator|multi\.old|multi\.store\.Etsy/.test(JSON.stringify(all)));
+      const chat = async () => (await M('GET', '/api/portal/chat?channel=inquiry')).data.messages.map((x) => x.body);
+      await admin('POST', `/api/clients/${etsy.id}/chat`, { channel: 'inquiry', body: 'answered from the etsy account' });
+      await M('POST', '/api/portal/chat', { channel: 'inquiry', body: 'thanks' });
+      check('there is one chat for all accounts: what was written before the joining is still there', (await chat()).join('|') === 'written on the old login|answered from the etsy account|thanks'
+        && (await admin('GET', `/api/clients/${old.id}/chat?channel=inquiry`)).data.messages.length === 3);
+      check('an account that is switched off disappears from the portal', (await admin('PUT', `/api/clients/${old.id}`, { status: 'disabled' })).status === 200 && (await M('GET', '/api/portal/sales')).data.currencies[0].total.orders === 3);
+      await admin('PUT', `/api/clients/${old.id}`, { status: 'active' });
+      check('the main login cannot be deleted while accounts sign in through it', (await admin('DELETE', `/api/clients/${main.id}`)).status === 400);
+      check('separating gives the account back its own login, with everything it had', (await admin('POST', `/api/clients/${old.id}/unlink`, {})).status === 200
+        && (await OLD('POST', '/api/auth/login', { portal: 'client', departmentId: amazonId, username: 'multi.old', password: PW })).status === 200 && (await OLD('GET', '/api/portal/sales')).data.currencies[0].total.orders === 3
+        && (await OLD('GET', '/api/portal/chat?channel=inquiry')).data.messages.length === 1);
+      for (const id of [etsy.id, main.id, old.id]) await admin('DELETE', `/api/clients/${id}`);
+    }
+
     console.log('Speed and reliability: sign-in off the main thread, health, the server watching itself');
     {
       const tP = (await hod2('POST', '/api/teams', { name: 'Perf' })).data.id;

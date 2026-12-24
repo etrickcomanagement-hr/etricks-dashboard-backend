@@ -4,6 +4,7 @@ const db = require('../../core/db');
 const notify = require('../../core/notify');
 const { loadEmployee } = require('../../core/scope');
 const clientAccounts = require('../../core/clientaccounts');
+const group = require('../../core/clientgroup');
 const { converter, rates, CURRENCIES } = require('../../core/currency');
 const { HttpError, int, str, num, date, oneOf, range, today, addDays, bad, round, parseJson } = require('../../core/util');
 
@@ -242,7 +243,7 @@ module.exports = {
          ON CONFLICT(client_id, employee_id) DO UPDATE SET from_date=excluded.from_date, to_date=excluded.to_date, data=excluded.data, hash=excluded.hash, row_count=excluded.row_count, published_at=excluded.published_at, account_no=COALESCE(sheet_publications.account_no, excluded.account_no)`,
         clientId, ctx.user.employeeId, dates.reduce((a, b) => (a < b ? a : b)), dates.reduce((a, b) => (a > b ? a : b)), JSON.stringify(data), hash, data.rows.length, now, account);
       ctx.audit('sheet_published', 'orders', clientId, `${client.username}: ${data.rows.length} rows`); // never the figures
-      notify.send({ clientId }, { title: 'Your sheet was updated', body: 'Open the Daily Sheet page of your portal.', link: '#/portal-sheet', kind: 'sheet' });
+      notify.send({ clientId: group.rootId(clientId) }, { title: 'Your sheet was updated', body: 'Open the Daily Sheet page of your portal.', link: '#/portal-sheet', kind: 'sheet' });
       return { clientId, username: client.username, account, publishedAt: now, rows: data.rows.length, upToDate: true };
     });
 
@@ -383,18 +384,37 @@ module.exports = {
 
     // ---- the client's view: the copies of the sheet the team sent, exactly as sent ----
     // One section per person who updated this client: "Account 1", "Account 2" ... The same number every time, never a name.
+    // A login with several store accounts has its sections named after them instead ("eBay · Store 1"), still never a person.
+    const portalStores = (clientId) => group.members(clientId).filter((s) => s.id === clientId || s.status === 'active');
+    const publicationsFor = (clientId, columns) => {
+      const stores = portalStores(clientId);
+      const ids = stores.map((s) => s.id);
+      return { stores, pubs: db.all(`SELECT ${columns} FROM sheet_publications WHERE client_id IN (${group.marks(ids)}) ORDER BY client_id, COALESCE(account_no, 1e9), id`, ...ids) };
+    };
     m.get('/api/portal/sheet', { roles: ['client'] }, (ctx) => {
-      const pubs = db.all('SELECT id, from_date, to_date, data, published_at, account_no FROM sheet_publications WHERE client_id=? ORDER BY COALESCE(account_no, 1e9), id', ctx.user.clientId);
+      const { stores, pubs } = publicationsFor(ctx.user.clientId, 'id, client_id, from_date, to_date, data, published_at, account_no');
+      const joined = stores.length > 1;
+      const names = group.labels(stores);
+      const order = new Map(stores.map((s, i) => [s.id, i]));
+      pubs.sort((a, b) => order.get(a.clientId) - order.get(b.clientId)); // the main account first, as on the Sales page
+      const used = new Map();
       const sheets = pubs.map((p, i) => {
         const d = parseJson(p.data, { columns: [], rows: [] });
-        const account = p.accountNo ?? i + 1;
-        return { account, title: `Account ${account}`, publishedAt: p.publishedAt, from: p.fromDate, to: p.toDate, columns: d.columns, rows: d.rows, totals: totals(d.rows).byCurrency };
+        let account = p.accountNo ?? i + 1;
+        let title = `Account ${account}`;
+        if (joined) {
+          const n = (used.get(p.clientId) || 0) + 1;
+          used.set(p.clientId, n);
+          account = i + 1;
+          title = n > 1 ? `${names.get(p.clientId)} (${n})` : names.get(p.clientId);
+        }
+        return { account, title, publishedAt: p.publishedAt, from: p.fromDate, to: p.toDate, columns: d.columns, rows: d.rows, totals: totals(d.rows).byCurrency };
       });
       return { username: db.get('SELECT username FROM clients WHERE id=?', ctx.user.clientId)?.username ?? null, sheets };
     });
     // A tiny answer the page asks every few seconds: it loads the sheets only when this changes.
     m.get('/api/portal/sheet/stamp', { roles: ['client'] }, (ctx) => ({
-      stamp: db.all('SELECT id, published_at FROM sheet_publications WHERE client_id=? ORDER BY id', ctx.user.clientId).map((p) => `${p.id}:${p.publishedAt}`).join('|'),
+      stamp: publicationsFor(ctx.user.clientId, 'id, client_id, published_at, account_no').pubs.map((p) => `${p.id}:${p.publishedAt}`).join('|'),
     }));
   },
 };
