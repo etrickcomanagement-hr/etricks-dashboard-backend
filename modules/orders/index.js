@@ -103,6 +103,8 @@ module.exports = {
      CREATE INDEX idx_pub_client ON sheet_publications(client_id);`,
     // 7: which section ("Account 1", "Account 2" ...) of the client's portal a copy belongs to; the clients module fills it in
     'ALTER TABLE sheet_publications ADD COLUMN account_no INTEGER;',
+    // who has already been looked at for a day by the 11 pm missing-report alert (core/reportwatch.js)
+    'CREATE TABLE report_checks (date TEXT NOT NULL, employee_id INTEGER NOT NULL, PRIMARY KEY (date, employee_id));',
   ],
 
   routes(m) {

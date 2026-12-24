@@ -6,6 +6,7 @@ const config = require('./core/config');
 const modules = require('./core/modules');
 const http = require('./core/http');
 const backup = require('./core/backup');
+const reportWatch = require('./core/reportwatch');
 const auth = require('./core/auth');
 
 if ((config.onRailway || config.onRender) && !config.hasPersistentStorage) {
@@ -33,6 +34,7 @@ server.listen(config.port, config.host, () => {
   console.log(`Data folder: ${config.dataDir}  (timezone ${process.env.TZ})`);
   // The backups start a few seconds AFTER the server answers, so a restart never keeps anybody waiting for them.
   setTimeout(() => backup.startScheduler(), 4000);
+  setTimeout(() => reportWatch.startScheduler(), 6000);
   setInterval(() => db.tidy(), 6 * 3600e3).unref();
 });
 

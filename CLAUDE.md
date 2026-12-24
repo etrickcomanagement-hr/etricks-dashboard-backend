@@ -47,6 +47,7 @@ Optional **website access password** (Settings): every visitor must type it befo
   3. **Alerts**: urgent messages (OTP and so on) that trigger loud notifications. Their text is never put in notifications or logs.
   4. **Daily Sheet**: a copy of the member's sheet, sent with "Update client". There is one tab per account.
 - **Daily Reports (sheet):** fixed columns SR#, Date, Order Id, Customer Details, Qty, Supplier Order No, You Earned, Ali Exp Price, Net Profit, ROI %, Comments, Refunds, Note about orders, Currency, plus up to 6 custom columns per member. There is one sheet per client. Cells accept formulas such as `=12*3.5+4`, and a pasted Google Sheet is accepted. **The client sees it only after "Update client".**
+- **Missing daily report alert** (`core/reportwatch.js`): at 11 pm the admin inbox (admin + Operations) is told which members / team leaders checked in that day and wrote nothing in Daily Reports, one notification per department. Weekly off and approved leave excluded; a shift that just started is looked at the next day. Tests: `scripts/report-watch-test.js`.
 - **Client Updates** (old Sales page) restored. Each update has its own currency.
 - **Attendance:** check-in/out and breaks, up to 4 sessions a day. Members are approved by their leader or head. Leaders and heads are auto-approved.
 - **Leave:** requests from members, leaders and heads. **Only the admin sees and decides them.**

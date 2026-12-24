@@ -7,6 +7,6 @@
   "scripts": {
     "start": "node --no-warnings server.js",
     "load": "node --no-warnings scripts/load-test.js",
-    "test": "node --no-warnings scripts/smoke-test.js && node --no-warnings scripts/backup-cycle-test.js"
+    "test": "node --no-warnings scripts/smoke-test.js && node --no-warnings scripts/backup-cycle-test.js && node --no-warnings scripts/report-watch-test.js"
   }
 }
